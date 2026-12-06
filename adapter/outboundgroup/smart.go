@@ -363,6 +363,9 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				s.publishPin(plan.pin, plan.generation, plan.memberID(proxy), proxy, C.UDP, metadata.WildcardTarget)
 			}
 			s.onDialSuccess()
+			if plan.pin.UDP != nil && len(plan.members) > 1 {
+				pc = &udpPathConn{PacketConn: pc, path: plan.pin.UDP.Member(plan.memberID(proxy)), ip: metadata.DstIP.Unmap(), port: metadata.DstPort}
+			}
 			return s.WrapPacketConnWithMetric(pc, proxy, metadata, connectTime), nil
 		}
 

@@ -31,6 +31,7 @@ type PinGeneration struct {
 // PinAttempt captures a version of the entry before any network operation.
 // Winner is an index in the captured membership plus one. Zero is unpinned.
 type PinAttempt struct {
+	UDP        *UDPPaths
 	Winner     uint32
 	Expired    bool
 	Candidates []string
@@ -40,6 +41,7 @@ type PinAttempt struct {
 }
 
 type pinCell struct {
+	udp        *UDPPaths
 	generation PinGeneration
 	order      uint64
 	revision   uint64
@@ -80,6 +82,9 @@ func (c *PinCache) Begin(key PinKey, generation PinGeneration, order uint64, now
 	}
 	if cell == nil {
 		cell = &pinCell{generation: generation}
+		if key.Network == C.UDP {
+			cell.udp = new(UDPPaths)
+		}
 		c.entries.Set(key, cell)
 	}
 	if order > cell.order {
@@ -101,6 +106,7 @@ func (c *PinCache) Peek(key PinKey, generation PinGeneration, now time.Time) Pin
 
 func pinAttempt(key PinKey, cell *pinCell, now time.Time) PinAttempt {
 	return PinAttempt{
+		UDP:        cell.udp,
 		Winner:     cell.winner,
 		Expired:    cell.winner != 0 && !now.Before(cell.expires),
 		Candidates: cell.candidates,

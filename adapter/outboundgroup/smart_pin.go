@@ -121,6 +121,15 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 		plan.pin = cache.Begin(key, plan.generation, order, now)
 		winner = plan.pinnedProxy()
 	}
+	if plan.pin.UDP != nil {
+		deferred := plan.pin.UDP.Deferred(now, stalledConnectionGrace, udpFailureTTL)
+		if len(deferred) != 0 && (winner == nil || deferred[plan.pin.Winner]) {
+			if alternatives := s.udpRetryOrder(metadata, members, deferred); len(alternatives) != 0 {
+				plan.proxies = alternatives
+				return plan
+			}
+		}
+	}
 	if winner != nil && (!isUDP || winner.SupportUDP()) {
 		plan.pinned = true
 		pinned = winner
@@ -145,6 +154,41 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 	plan.proxies = proxies
 	plan.keepPin = plan.pinned && softSkipped
 	return plan
+}
+
+// Rank the full eligible pool before moving silent members behind the rest.
+// If all candidates are silent, preserve the normal selection and pin.
+func (s *Smart) udpRetryOrder(metadata *C.Metadata, members []C.Proxy, deferred map[uint32]bool) []C.Proxy {
+	names, weights := s.rankedProxies(metadata.SmartTarget, true)
+	ranked, _ := s.filterProxies(metadata, metadata.WildcardTarget, nil, names, weights, members, len(members), true)
+	silent := make(map[C.Proxy]bool, len(deferred))
+	for i, member := range members {
+		if deferred[uint32(i+1)] {
+			silent[member] = true
+		}
+	}
+	var ready, fallback []C.Proxy
+	for _, candidate := range ranked {
+		if !candidate.SupportUDP() || !candidate.AliveForTestUrl(s.testUrl) {
+			continue
+		}
+		if silent[candidate] {
+			fallback = append(fallback, candidate)
+		} else {
+			ready = append(ready, candidate)
+		}
+		if len(ready) == maxSelected {
+			return ready
+		}
+	}
+	if len(ready) == 0 {
+		return nil
+	}
+	ready = append(ready, fallback...)
+	if len(ready) > maxSelected {
+		return ready[:maxSelected]
+	}
+	return ready
 }
 
 func (s *Smart) rankedProxies(target string, udp bool) ([]string, []float64) {
