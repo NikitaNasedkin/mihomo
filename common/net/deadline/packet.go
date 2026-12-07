@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -23,6 +24,10 @@ type NetPacketConn struct {
 	disablePipe  atomic.Bool
 	inRead       atomic.Bool
 	resultCh     chan any
+	closed       chan struct{}
+	deadlineMu   sync.Mutex
+	closeOnce    sync.Once
+	closeErr     error
 }
 
 func NewNetPacketConn(pc net.PacketConn) net.PacketConn {
@@ -30,6 +35,7 @@ func NewNetPacketConn(pc net.PacketConn) net.PacketConn {
 		PacketConn:   pc,
 		pipeDeadline: MakePipeDeadline(),
 		resultCh:     make(chan any, 1),
+		closed:       make(chan struct{}),
 	}
 	npc.resultCh <- nil
 	if enhancePC, isEnhance := pc.(packet.EnhancePacketConn); isEnhance {
@@ -76,8 +82,8 @@ FOR:
 					c.resultCh <- nil // finish cache read
 					return
 				}
-				c.resultCh <- result // another type of read
-				runtime.Gosched()    // allowing other goroutines to run
+				c.deliver(result) // another type of read
+				runtime.Gosched() // allowing other goroutines to run
 				continue FOR
 			} else {
 				c.resultCh <- nil
@@ -85,6 +91,8 @@ FOR:
 			}
 		case <-c.pipeDeadline.Wait():
 			return 0, nil, os.ErrDeadlineExceeded
+		case <-c.closed:
+			return 0, nil, net.ErrClosed
 		}
 	}
 
@@ -97,8 +105,16 @@ FOR:
 		return
 	}
 
-	<-c.resultCh
-	go c.pipeReadFrom(len(p))
+	select {
+	case result := <-c.resultCh:
+		if result == nil {
+			go c.pipeReadFrom(len(p))
+		} else {
+			c.deliver(result)
+		}
+	case <-c.closed:
+		return 0, nil, net.ErrClosed
+	}
 
 	return c.ReadFrom(p)
 }
@@ -111,25 +127,84 @@ func (c *NetPacketConn) pipeReadFrom(size int) {
 	result.data = buffer
 	result.addr = addr
 	result.err = err
-	c.resultCh <- result
+	c.deliver(result)
+}
+
+func (c *NetPacketConn) deliver(result any) {
+	if isClosedChan(c.closed) {
+		releasePacketResult(result)
+		return
+	}
+	select {
+	case c.resultCh <- result:
+		// If Close drained the queue before this send, ownership is still
+		// ours. If a reader has already received the result, it owns it.
+		if isClosedChan(c.closed) {
+			c.discardPending()
+		}
+	case <-c.closed:
+		releasePacketResult(result)
+	}
+}
+
+func (c *NetPacketConn) discardPending() {
+	select {
+	case result := <-c.resultCh:
+		releasePacketResult(result)
+	default:
+	}
+}
+
+func releasePacketResult(result any) {
+	switch result := result.(type) {
+	case *enhanceReadResult:
+		if result.put != nil {
+			result.put()
+		}
+	case *singReadResult:
+		if result.buffer != nil {
+			result.buffer.Release()
+		}
+	case *singWaitReadResult:
+		if result.buffer != nil {
+			result.buffer.Release()
+		}
+	}
+}
+
+func (c *NetPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.deadlineMu.Lock()
+		close(c.closed)
+		c.pipeDeadline.Set(time.Time{})
+		c.deadlineMu.Unlock()
+		c.discardPending()
+		c.closeErr = c.PacketConn.Close()
+	})
+	return c.closeErr
 }
 
 func (c *NetPacketConn) SetReadDeadline(t time.Time) error {
-	if c.disablePipe.Load() {
-		return c.PacketConn.SetReadDeadline(t)
-	} else if c.inRead.Load() {
+	c.deadlineMu.Lock()
+	if isClosedChan(c.closed) {
+		c.deadlineMu.Unlock()
+		return net.ErrClosed
+	}
+	if c.disablePipe.Load() || c.inRead.Load() {
 		c.disablePipe.Store(true)
+		c.deadlineMu.Unlock()
 		return c.PacketConn.SetReadDeadline(t)
 	}
 	c.deadline.Store(t)
 	c.pipeDeadline.Set(t)
+	c.deadlineMu.Unlock()
 	return nil
 }
 
 func (c *NetPacketConn) ReaderReplaceable() bool {
 	select {
 	case result := <-c.resultCh:
-		c.resultCh <- result
+		c.deliver(result)
 		if result != nil {
 			return false // cache reading
 		} else {

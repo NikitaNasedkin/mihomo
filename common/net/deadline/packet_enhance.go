@@ -45,8 +45,8 @@ FOR:
 					c.netPacketConn.resultCh <- nil // finish cache read
 					return
 				}
-				c.netPacketConn.resultCh <- result // another type of read
-				runtime.Gosched()                  // allowing other goroutines to run
+				c.netPacketConn.deliver(result) // another type of read
+				runtime.Gosched()               // allowing other goroutines to run
 				continue FOR
 			} else {
 				c.netPacketConn.resultCh <- nil
@@ -54,6 +54,8 @@ FOR:
 			}
 		case <-c.netPacketConn.pipeDeadline.Wait():
 			return nil, nil, nil, os.ErrDeadlineExceeded
+		case <-c.netPacketConn.closed:
+			return nil, nil, nil, net.ErrClosed
 		}
 	}
 
@@ -66,8 +68,16 @@ FOR:
 		return
 	}
 
-	<-c.netPacketConn.resultCh
-	go c.pipeWaitReadFrom()
+	select {
+	case result := <-c.netPacketConn.resultCh:
+		if result == nil {
+			go c.pipeWaitReadFrom()
+		} else {
+			c.netPacketConn.deliver(result)
+		}
+	case <-c.netPacketConn.closed:
+		return nil, nil, nil, net.ErrClosed
+	}
 
 	return c.WaitReadFrom()
 }
@@ -79,5 +89,5 @@ func (c *enhancePacketConn) pipeWaitReadFrom() {
 	result.put = put
 	result.addr = addr
 	result.err = err
-	c.netPacketConn.resultCh <- result
+	c.netPacketConn.deliver(result)
 }
