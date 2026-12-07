@@ -10,6 +10,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/provider"
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -32,6 +33,7 @@ func TestSmartVlessUDPFallsBackAfterStalledTLS(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
 	gotClientHello := make(chan struct{})
+	stalledClosed := make(chan error, 1)
 	go func() {
 		conn, err := listener.AcceptTCP()
 		if err != nil {
@@ -43,7 +45,8 @@ func TestSmartVlessUDPFallsBackAfterStalledTLS(t *testing.T) {
 		if _, err := io.ReadFull(conn, firstByte[:]); err == nil {
 			close(gotClientHello)
 			// Read the ClientHello but deliberately send no TLS response.
-			_, _ = io.Copy(io.Discard, conn)
+			_, err := io.Copy(io.Discard, conn)
+			stalledClosed <- err
 		}
 	}()
 
@@ -60,6 +63,42 @@ func TestSmartVlessUDPFallsBackAfterStalledTLS(t *testing.T) {
 	case <-gotClientHello:
 	default:
 		t.Fatal("Smart did not attempt TLS on the first candidate")
+	}
+	select {
+	case err := <-stalledClosed:
+		require.NoError(t, err, "stalled dial must close after the fallback wins")
+	case <-time.After(lifecycleTimeout):
+		t.Fatal("stalled dial did not close")
+	}
+}
+
+func TestSmartVlessUDPKeepsSlowPrimaryWhenFallbackFails(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	fallbackTried := make(chan struct{})
+	go func() {
+		conn, err := listener.AcceptTCP()
+		if err == nil {
+			_ = conn.Close()
+			close(fallbackTried)
+		}
+	}()
+
+	// This handshake needs more than half of the total UDP dial budget.
+	primary := newSmartVlessGRPC(t, "slow", smartVlessEchoServer(t, 3200*time.Millisecond))
+	fallback := newSmartVlessGRPC(t, "failed", listener.Addr())
+	group := newLifecycleSmart(t, primary, fallback)
+	metadata := smartVlessUDPDestination()
+	group.classifyTarget(metadata)
+	group.store.StorePrefetchResult(group.Name(), group.configName, metadata.SmartTarget, true,
+		[]string{primary.Name(), fallback.Name()}, []float64{1, 0.9})
+
+	requireSmartVlessUDPEcho(t, group, metadata, C.DefaultUDPTimeout, primary.Name(), group.Name())
+	select {
+	case <-fallbackTried:
+	default:
+		t.Fatal("Smart did not try the fallback while the primary was opening")
 	}
 }
 
@@ -84,6 +123,92 @@ func TestSmartVlessUDPThroughSelectorWithShortHistory(t *testing.T) {
 		[]string{selector.Name(), fallback.Name()}, []float64{1, 0.9})
 
 	requireSmartVlessUDPEcho(t, group, metadata, C.DefaultUDPTimeout, proxy.Name(), selector.Name(), group.Name())
+}
+
+func TestSmartUDPClosesLateConnectionAndKeepsWinnerAddress(t *testing.T) {
+	loserAddress := netip.MustParseAddr("127.0.0.2")
+	winnerAddress := netip.MustParseAddr("127.0.0.3")
+	loserClosed := make(chan struct{})
+	primary := &testUDPDialProxy{Proxy: newLifecycleProxy('A'), dial: func(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+		metadata.DstIP = loserAddress
+		<-ctx.Done()
+		return &testUDPDialConn{closed: loserClosed}, nil
+	}}
+	winner := &testUDPDialConn{closed: make(chan struct{})}
+	fallback := &testUDPDialProxy{Proxy: newLifecycleProxy('B'), dial: func(_ context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+		metadata.DstIP = winnerAddress
+		return winner, nil
+	}}
+
+	group := newLifecycleSmart(t, primary, fallback)
+	metadata := smartVlessUDPDestination()
+	group.classifyTarget(metadata)
+	group.store.StorePrefetchResult(group.Name(), group.configName, metadata.SmartTarget, true,
+		[]string{primary.Name(), fallback.Name()}, []float64{1, 0.9})
+
+	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
+	defer cancel()
+	conn, err := group.ListenPacketContext(ctx, metadata)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.Equal(t, winnerAddress, metadata.DstIP)
+	select {
+	case <-loserClosed:
+	case <-ctx.Done():
+		t.Fatal("late connection from the canceled attempt was not closed")
+	}
+	select {
+	case <-winner.closed:
+		t.Fatal("winner was closed along with the canceled attempt")
+	default:
+	}
+}
+
+func TestSmartUDPLeavesEarlierAttemptEligibleAfterTerminalFallbackError(t *testing.T) {
+	fallbackTried := make(chan struct{})
+	winner := &testUDPDialConn{closed: make(chan struct{})}
+	primary := &testUDPDialProxy{Proxy: newLifecycleProxy('A'), dial: func(ctx context.Context, _ *C.Metadata) (C.PacketConn, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-fallbackTried:
+			return winner, nil
+		}
+	}}
+	fallback := &testUDPDialProxy{Proxy: newLifecycleProxy('B'), dial: func(context.Context, *C.Metadata) (C.PacketConn, error) {
+		close(fallbackTried)
+		return nil, resolver.ErrIPVersion
+	}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	proxies := []C.Proxy{primary, fallback}
+	group := newLifecycleSmart(t, proxies...)
+	result := group.dialUDPCandidates(ctx, proxies, *smartVlessUDPDestination(), func(smartUDPDialResult) {})
+	require.NoError(t, result.err)
+	require.Same(t, winner, result.pc)
+	require.NoError(t, result.pc.Close())
+}
+
+type testUDPDialProxy struct {
+	C.Proxy
+	dial func(context.Context, *C.Metadata) (C.PacketConn, error)
+}
+
+func (p *testUDPDialProxy) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+	return p.dial(ctx, metadata)
+}
+
+type testUDPDialConn struct {
+	C.PacketConn
+	closed chan struct{}
+}
+
+func (c *testUDPDialConn) AppendToChains(C.ProxyAdapter) {}
+
+func (c *testUDPDialConn) Close() error {
+	close(c.closed)
+	return nil
 }
 
 func smartVlessUDPDestination() *C.Metadata {
