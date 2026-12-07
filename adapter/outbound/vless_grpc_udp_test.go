@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"testing"
-	"time"
 
 	C "github.com/metacubex/mihomo/constant"
 )
@@ -28,7 +27,8 @@ func TestVlessGRPCUDPReportsRefusedTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = proxy.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// Older Windows Go versions can take over two seconds to report a refusal.
+	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
 	defer cancel()
 	conn, err := proxy.ListenPacketContext(ctx, &C.Metadata{
 		NetWork: C.UDP, DstIP: netip.MustParseAddr("127.0.0.1"), DstPort: 9,
