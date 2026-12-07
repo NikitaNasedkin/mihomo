@@ -174,6 +174,10 @@ var _ C.Tunnel = (*TestTunnel)(nil)
 var _ net.Listener = (*TestTunnelListener)(nil)
 
 func NewHttpTestTunnel() *TestTunnel {
+	return newHTTPTestTunnel(false)
+}
+
+func newHTTPTestTunnel(passiveCarrier bool) *TestTunnel {
 	ctx, cancel := context.WithCancel(context.Background())
 	ln := &TestTunnelListener{ch: make(chan net.Conn), ctx: ctx, cancel: cancel, addr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(remoteAddr, 0))}
 
@@ -344,6 +348,11 @@ func NewHttpTestTunnel() *TestTunnel {
 				//ctx, cancel := context.WithTimeout(ctx, C.DefaultTLSTimeout)
 				//defer cancel()
 				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					return
+				}
+				if passiveCarrier && metadata.Host == realityDest {
+					// Without a TLSMirror traffic generator, the carrier sends no HTTP/2 preface.
+					_, _ = io.Copy(io.Discard, tlsConn)
 					return
 				}
 				//if tlsConn.ConnectionState().NegotiatedProtocol == http.Http2NextProtoTLS {

@@ -27,7 +27,9 @@ func testInboundVMess(t *testing.T, inboundOptions inbound.VmessOption, outbound
 		return
 	}
 
-	tunnel := NewHttpTestTunnel()
+	passiveCarrier := inboundOptions.TLSMirrorConfig.ConnectionEnrolment != nil &&
+		len(outboundOptions.TLSMirrorOpts.EmbeddedTrafficGenerator.Steps) == 0
+	tunnel := newHTTPTestTunnel(passiveCarrier)
 	defer tunnel.Close()
 
 	err = in.Listen(tunnel)
