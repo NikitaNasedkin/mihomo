@@ -31,7 +31,7 @@ func (s *Selector) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 
 // ListenPacketContext implements C.ProxyAdapter
 func (s *Selector) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
-	pc, err := s.selectedProxy(true).ListenPacketContext(ctx, metadata)
+	pc, err := listenPacketThroughGroup(ctx, s.selectedProxy(true), metadata)
 	if err == nil {
 		pc.AppendToChains(s)
 	}

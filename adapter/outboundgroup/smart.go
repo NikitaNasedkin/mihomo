@@ -339,7 +339,15 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	}
 
 	singleProxyRetry := (len(proxies) == 1)
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, C.DefaultUDPTimeout)
+		defer cancel()
+		deadline, _ = ctx.Deadline()
+	}
 
+dialCandidates:
 	for i := 0; i < limit; i++ {
 		proxy := proxies[i]
 		attempts := 1
@@ -348,13 +356,25 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		}
 
 		for a := 0; a < attempts; a++ {
-			timeout := s.dialTimeout(metadata, proxy, C.DefaultUDPTimeout)
+			if err := ctx.Err(); err != nil {
+				finalErr = err
+				break dialCandidates
+			}
+			// Share the remaining budget among the remaining distinct exits.
+			// A fast failure leaves its unused time for the next candidate.
+			timeout := time.Until(deadline) / time.Duration(limit-i)
+			if timeout > C.DefaultUDPTimeout {
+				timeout = C.DefaultUDPTimeout
+			}
 			ctxDial, cancel := context.WithTimeout(ctx, timeout)
+			ctxDial = context.WithValue(ctxDial, udpDialTimeoutKey{}, func(metadata *C.Metadata) time.Duration {
+				return s.dialTimeout(metadata, proxy, C.DefaultUDPTimeout)
+			})
 			start := time.Now()
 			// A candidate may resolve the host before failing to open its
 			// transport. Only the successful candidate owns the NAT mapping.
 			original := *metadata
-			pc, err = proxy.ListenPacketContext(ctxDial, metadata)
+			pc, err = listenPacketThroughGroup(ctxDial, proxy, metadata)
 			cancel()
 			connectTime := time.Since(start).Milliseconds()
 
@@ -474,11 +494,6 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 // dialTimeout converts the remembered connect time into a deadline: a node that was slow
 // before fails fast instead of holding the whole batch until the default timeout.
 func (s *Smart) dialTimeout(metadata *C.Metadata, proxy C.Proxy, max time.Duration) time.Duration {
-	if metadata.NetWork == C.UDP && proxy.ProxyInfo().PooledUDPTransport {
-		// A pooled stream can open in one millisecond. That sample cannot set
-		// a deadline for the next handshake after the pooled connection closes.
-		return max
-	}
 	historyConnectTime := s.getHistoryConnectStats(metadata, proxy)
 	if historyConnectTime <= 0 {
 		return max
