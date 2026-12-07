@@ -24,6 +24,7 @@ import (
 	"github.com/metacubex/mihomo/transport/vmess"
 
 	"github.com/metacubex/http"
+	"github.com/metacubex/http/httptrace"
 )
 
 const (
@@ -330,6 +331,10 @@ func ServiceNameToPath(serviceName string) string {
 }
 
 func (t *Transport) Dial() (net.Conn, error) {
+	return t.dial(context.Background(), false)
+}
+
+func (t *Transport) dial(ctx context.Context, waitForTransport bool) (net.Conn, error) {
 	serviceName := "GunService"
 	if t.cfg.ServiceName != "" {
 		serviceName = t.cfg.ServiceName
@@ -358,7 +363,24 @@ func (t *Transport) Dial() (net.Conn, error) {
 		ProtoMinor: 0,
 		Header:     header,
 	}
-	request = request.WithContext(t.ctx)
+	requestContext := t.ctx
+	var cancelRequest context.CancelFunc
+	var transportReady chan error
+	var reportTransport func(error)
+	if waitForTransport {
+		requestContext, cancelRequest = context.WithCancel(requestContext)
+		transportReady = make(chan error, 1)
+		var reportOnce sync.Once
+		reportTransport = func(err error) {
+			reportOnce.Do(func() { transportReady <- err })
+		}
+		// GotConn follows HTTP/2 connection acquisition. A gRPC server can
+		// wait for client data before sending response headers.
+		requestContext = httptrace.WithClientTrace(requestContext, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { reportTransport(nil) },
+		})
+	}
+	request = request.WithContext(requestContext)
 	initStarted := make(chan struct{})
 
 	conn := &Conn{
@@ -366,6 +388,9 @@ func (t *Transport) Dial() (net.Conn, error) {
 			close(initStarted)
 			request = request.WithContext(httputils.NewAddrContext(addr, request.Context()))
 			response, err := t.transport.RoundTrip(request)
+			if reportTransport != nil {
+				reportTransport(err)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -375,13 +400,30 @@ func (t *Transport) Dial() (net.Conn, error) {
 	}
 
 	t.count.Add(1)
-	conn.onClose = func() { t.count.Add(-1) }
+	conn.onClose = func() {
+		if cancelRequest != nil {
+			cancelRequest()
+		}
+		t.count.Add(-1)
+	}
 
 	go conn.Init()
 
 	// ensure conn.initOnce.Do has been called before return
 	// prevent the race caused by the return side immediately calling conn.Close
 	<-initStarted
+	if waitForTransport {
+		var err error
+		select {
+		case err = <-transportReady:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
 
 	return conn, nil
 }
@@ -409,6 +451,12 @@ func NewClient(maker func() *Transport, maxConnections, minStreams, maxStreams i
 
 func (c *Client) Dial() (net.Conn, error) {
 	return c.getTransport().Dial()
+}
+
+// DialWithTransport waits for HTTP/2 to acquire a connection. The context
+// bounds the dial only, so canceling it after success leaves the stream open.
+func (c *Client) DialWithTransport(ctx context.Context) (net.Conn, error) {
+	return c.getTransport().dial(ctx, true)
 }
 
 func (c *Client) Close() error {
