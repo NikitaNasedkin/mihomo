@@ -3,9 +3,11 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -17,11 +19,18 @@ type packetSender struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	ch     chan C.PacketAdapter
+	sendMu sync.Mutex
 
 	// destination NAT mapping
-	originToTarget map[string]netip.Addr
-	targetToOrigin map[netip.Addr]netip.Addr
+	originToTarget map[udpDestination]netip.Addr
+	targetToOrigin map[netip.AddrPort]netip.Addr
+	uniqueOrigin   map[netip.Addr]netip.Addr
 	mappingMutex   sync.RWMutex
+}
+
+type udpDestination struct {
+	host string
+	port uint16
 }
 
 // newPacketSender return a chan based C.PacketSender
@@ -34,42 +43,58 @@ func newPacketSender() C.PacketSender {
 		cancel: cancel,
 		ch:     ch,
 
-		originToTarget: make(map[string]netip.Addr),
-		targetToOrigin: make(map[netip.Addr]netip.Addr),
+		originToTarget: make(map[udpDestination]netip.Addr),
+		targetToOrigin: make(map[netip.AddrPort]netip.Addr),
+		uniqueOrigin:   make(map[netip.Addr]netip.Addr),
 	}
 }
 
 func (s *packetSender) AddMapping(originMetadata *C.Metadata, metadata *C.Metadata) {
 	s.mappingMutex.Lock()
 	defer s.mappingMutex.Unlock()
-	originKey := originMetadata.String()
-	originAddr := originMetadata.DstIP
-	targetAddr := metadata.DstIP
+	originKey := udpDestination{host: originMetadata.String(), port: originMetadata.DstPort}
+	originAddr := originMetadata.DstIP.Unmap()
+	targetAddr := metadata.DstIP.Unmap()
 	if addr := s.originToTarget[originKey]; !addr.IsValid() { // overwrite only if the record is illegal
 		s.originToTarget[originKey] = targetAddr
 	}
-	if addr := s.targetToOrigin[targetAddr]; !addr.IsValid() { // overwrite only if the record is illegal
-		s.targetToOrigin[targetAddr] = originAddr
+	if !originAddr.IsValid() || !targetAddr.IsValid() {
+		return
+	}
+	peer := netip.AddrPortFrom(targetAddr, metadata.DstPort)
+	if _, exists := s.targetToOrigin[peer]; !exists {
+		s.targetToOrigin[peer] = originAddr
+	}
+	previous, known := s.uniqueOrigin[targetAddr]
+	if !known {
+		s.uniqueOrigin[targetAddr] = originAddr
+	} else if previous != originAddr {
+		// Different fake IPs resolved to this address. An unknown source
+		// port is no longer enough to identify either fake IP.
+		s.uniqueOrigin[targetAddr] = netip.Addr{}
 	}
 }
 
-func (s *packetSender) RestoreReadFrom(addr netip.Addr) netip.Addr {
+func (s *packetSender) RestoreReadFrom(peer netip.AddrPort) netip.Addr {
 	s.mappingMutex.RLock()
 	defer s.mappingMutex.RUnlock()
-	if originAddr := s.targetToOrigin[addr]; originAddr.IsValid() {
+	if originAddr := s.targetToOrigin[peer]; originAddr.IsValid() {
 		return originAddr
 	}
-	return addr
+	if originAddr := s.uniqueOrigin[peer.Addr()]; originAddr.IsValid() {
+		return originAddr
+	}
+	return peer.Addr()
 }
 
-func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
+func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) error {
 	defer packet.Drop()
 	metadata := packet.Metadata()
 
 	var addr *net.UDPAddr
 
 	s.mappingMutex.RLock()
-	targetAddr := s.originToTarget[metadata.String()]
+	targetAddr := s.originToTarget[udpDestination{host: metadata.String(), port: metadata.DstPort}]
 	s.mappingMutex.RUnlock()
 
 	if targetAddr.IsValid() {
@@ -87,18 +112,18 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 			//       but we want keep sequence sending so can't open a new goroutine
 			if err := pc.ResolveUDP(s.ctx, metadata); err != nil {
 				log.Warnln("[UDP] Resolve Ip error: %s", err)
-				return
+				return nil
 			}
 		}
 
 		if !metadata.DstIP.IsValid() {
 			log.Warnln("[UDP] Destination ip not valid: %#v", metadata)
-			return
+			return nil
 		}
 		s.AddMapping(originMetadata, metadata)
 		addr = metadata.UDPAddr()
 	}
-	_ = handleUDPToRemote(packet, pc, addr)
+	return handleUDPToRemote(packet, pc, addr)
 }
 
 func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
@@ -110,7 +135,14 @@ func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
 			if proxy != nil {
 				proxy.UpdateWriteBack(packet)
 			}
-			s.processPacket(pc, packet)
+			err := s.processPacket(pc, packet)
+			// A UDP address or datagram error does not imply the relay is dead.
+			// Close an unusable transport to wake its reader, which owns NAT cleanup.
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) ||
+				errors.Is(err, io.EOF) || errors.Is(err, syscall.EPIPE) {
+				_ = pc.Close()
+				return
+			}
 		}
 	}
 }
@@ -127,25 +159,25 @@ func (s *packetSender) dropAll() {
 }
 
 func (s *packetSender) Send(packet C.PacketAdapter) {
+	s.sendMu.Lock()
 	select {
 	case <-s.ctx.Done():
-		packet.Drop() // sender closed before Send()
-		return
 	default:
+		select {
+		case s.ch <- packet:
+			s.sendMu.Unlock()
+			return
+		default:
+		}
 	}
-
-	select {
-	case s.ch <- packet:
-		// put ok, so don't drop packet, will process by other side of chan
-	case <-s.ctx.Done():
-		packet.Drop() // sender closed when putting data to chan
-	default:
-		packet.Drop() // chan is full
-	}
+	s.sendMu.Unlock()
+	packet.Drop()
 }
 
 func (s *packetSender) Close() {
+	s.sendMu.Lock()
 	s.cancel()
+	s.sendMu.Unlock()
 	s.dropAll()
 }
 
@@ -177,6 +209,9 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 		_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
 		data, put, from, err := pc.WaitReadFrom()
 		if err != nil {
+			if put != nil {
+				put()
+			}
 			return
 		}
 
@@ -190,12 +225,8 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 		}
 
 		fromAddrPort := fromUDPAddr.AddrPort()
-		fromAddr := fromAddrPort.Addr().Unmap()
-
-		// restore DestinationNAT
-		fromAddr = sender.RestoreReadFrom(fromAddr).Unmap()
-
-		fromAddrPort = netip.AddrPortFrom(fromAddr, fromAddrPort.Port())
+		fromAddrPort = netip.AddrPortFrom(fromAddrPort.Addr().Unmap(), fromAddrPort.Port())
+		fromAddrPort = netip.AddrPortFrom(sender.RestoreReadFrom(fromAddrPort), fromAddrPort.Port())
 
 		_, err = writeBack.WriteBack(data, net.UDPAddrFromAddrPort(fromAddrPort))
 		if put != nil {

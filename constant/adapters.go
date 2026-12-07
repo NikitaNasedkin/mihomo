@@ -310,10 +310,20 @@ func (s *packetAdapter) Key() string {
 }
 
 func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {
+	key := packet.LocalAddr().String()
+	if metadata.Type == SOCKS5 {
+		// Different SOCKS listeners can receive from the same client socket.
+		// The association belongs to the ingress that selected its route.
+		if incoming, ok := packet.(UDPPacketInAddr); ok {
+			if addr := incoming.InAddr(); addr != nil {
+				key += "|" + addr.String()
+			}
+		}
+	}
 	return &packetAdapter{
 		packet,
 		metadata,
-		packet.LocalAddr().String(),
+		key,
 	}
 }
 
@@ -340,7 +350,7 @@ type PacketSender interface {
 	AddMapping(originMetadata *Metadata, metadata *Metadata)
 	// RestoreReadFrom restore destination NAT for ReadFrom
 	// the implement must ensure returned netip.Add is valid (or just return input addr)
-	RestoreReadFrom(addr netip.Addr) netip.Addr
+	RestoreReadFrom(peer netip.AddrPort) netip.Addr
 }
 
 type NatTable interface {

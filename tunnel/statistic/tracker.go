@@ -192,6 +192,8 @@ type udpTracker struct {
 	manager *Manager
 
 	pushToManager bool `json:"-"`
+	closeOnce     sync.Once
+	closeErr      error
 
 	uploadBucketWindow   *bucketWindow
 	downloadBucketWindow *bucketWindow
@@ -239,9 +241,11 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 }
 
 func (ut *udpTracker) Close() error {
-	connErr := ut.PacketConn.Close()
-	ut.manager.Leave(ut)
-	return connErr
+	ut.closeOnce.Do(func() {
+		ut.closeErr = ut.PacketConn.Close()
+		ut.manager.Leave(ut)
+	})
+	return ut.closeErr
 }
 
 func (ut *udpTracker) Upstream() any {
