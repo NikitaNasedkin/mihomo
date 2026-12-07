@@ -71,16 +71,22 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 			Policy: policy.epoch, Membership: membership, Target: metadata.SmartTarget,
 		},
 	}
+	isUDP := metadata.NetWork == C.UDP
+	if isUDP && s.disableUDP {
+		return plan
+	}
 	if policy.name != "" {
 		for _, proxy := range members {
 			if proxy.Name() == policy.name {
+				if isUDP && !proxy.SupportUDP() {
+					return plan
+				}
 				plan.proxies = []C.Proxy{proxy}
 				plan.pinned = true
 				return plan
 			}
 		}
 	}
-	isUDP := metadata.NetWork == C.UDP
 	destination := metadata.Pure()
 	key := smart.PinKey{
 		Instance: s.pinInstance(), Config: s.configName, Group: s.Name(),
@@ -106,7 +112,7 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 	winner := plan.pinnedProxy()
 	// Decide from the winner's current exit state. Confirmation can come from
 	// another node's control answer or from deferred exit evidence being replayed.
-	for winner != nil && s.exitWatch.Defer(metadata.WildcardTarget, winner.Name(), now, smart.ProbeTimeout) {
+	for winner != nil && s.exitWatch.Defer(metadata.WildcardTarget, winner.Name(), now, smart.ProbeTimeout, reserve) {
 		if !reserve {
 			winner = nil
 			break
@@ -141,7 +147,7 @@ func (s *Smart) planProxies(metadata *C.Metadata, touch, reserve bool) smartDial
 		names, weights = s.rankedProxies(metadata.SmartTarget, isUDP)
 	}
 
-	proxies, softSkipped := s.filterProxies(metadata, metadata.WildcardTarget, pinned, names, weights, members, maxSelected, isUDP)
+	proxies, softSkipped := s.filterProxies(metadata, metadata.WildcardTarget, pinned, names, weights, members, maxSelected, isUDP, reserve)
 	plan.proxies = proxies
 	plan.keepPin = plan.pinned && softSkipped
 	return plan

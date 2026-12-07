@@ -83,9 +83,10 @@ const (
 )
 
 var (
-	flushQueueOnce    atomic.Bool
-	smartInitOnce     sync.Once
-	smartPinInstances atomic.Uint64
+	flushQueueOnce      atomic.Bool
+	smartInitOnce       sync.Once
+	smartPinInstances   atomic.Uint64
+	errSmartNoCandidate = errors.New("smart: no outbound available for destination")
 )
 
 type SmartOption struct {
@@ -243,8 +244,11 @@ func (s *Smart) GetConfigFilename() string {
 
 func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	plan := s.selectProxies(metadata, true)
+	if len(plan.proxies) == 0 {
+		return nil, errSmartNoCandidate
+	}
 	winner := plan.pinnedProxy()
-	var failedWinner bool
+	var failedPin bool
 	getBatch := func(proxies []C.Proxy, i int, pinned bool) ([]C.Proxy, time.Duration) {
 		begin, end := smartDialBatchBounds(len(proxies), i, pinned)
 		if begin == end {
@@ -279,8 +283,9 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				return nil, err
 			}
 			finalErr = err
-			if winner != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && lo.Contains(batch, winner) {
-				failedWinner = true
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) &&
+				(plan.refresh || (winner != nil && lo.Contains(batch, winner))) {
+				failedPin = true
 			}
 			continue
 		}
@@ -289,7 +294,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		pin, generation := plan.pin, plan.generation
 		wildcardTarget := metadata.WildcardTarget
 		publish := !plan.keepPin && (winner != p || plan.refresh)
-		fail := winner != nil && p == winner
+		fail := plan.refresh || (winner != nil && p == winner)
 		var handshake func(error)
 		if N.NeedHandshake(c) {
 			// A lazy transport has only handed back a handle. Keep just the
@@ -310,7 +315,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		return s.wrapConnWithMetric(c, p, metadata, connectTime, handshake), nil
 	}
 
-	if failedWinner {
+	if failedPin {
 		s.invalidatePin(plan.pin, plan.generation)
 	}
 	s.groupDialFailed(plan.proxies, finalErr)
@@ -322,8 +327,11 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 	plan := s.selectProxies(metadata, true)
 	proxies := plan.proxies
+	if len(proxies) == 0 {
+		return nil, errSmartNoCandidate
+	}
 	winner := plan.pinnedProxy()
-	var failedWinner bool
+	var failedPin bool
 
 	limit := len(proxies)
 	if limit > maxSelected {
@@ -343,19 +351,25 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 			timeout := s.dialTimeout(metadata, proxy, C.DefaultUDPTimeout)
 			ctxDial, cancel := context.WithTimeout(ctx, timeout)
 			start := time.Now()
+			// A candidate may resolve the host before failing to open its
+			// transport. Only the successful candidate owns the NAT mapping.
+			original := *metadata
 			pc, err = proxy.ListenPacketContext(ctxDial, metadata)
 			cancel()
 			connectTime := time.Since(start).Milliseconds()
 
 			if err != nil {
+				*metadata = original
 				if tunnel.ShouldStopRetry(err) {
 					return nil, err
 				}
 				finalErr = err
-				if winner != nil && proxy == winner && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
-					failedWinner = true
+				if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+					if plan.refresh || (winner != nil && proxy == winner) {
+						failedPin = true
+					}
+					go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 				}
-				go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 				continue
 			}
 
@@ -371,7 +385,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		}
 	}
 
-	if failedWinner {
+	if failedPin {
 		s.invalidatePin(plan.pin, plan.generation)
 	}
 
@@ -529,18 +543,16 @@ func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	if metadata == nil {
 		return s.GetProxies(touch)[0]
 	}
-	if selected := s.manualSelection.Load().name; selected != "" {
-		for _, proxy := range s.GetProxies(touch) {
-			if proxy.Name() == selected {
-				return proxy
-			}
-		}
+	proxies := s.planProxies(metadata, touch, false).proxies
+	if len(proxies) == 0 {
+		return nil
 	}
-	return s.planProxies(metadata, touch, false).proxies[0]
+	return proxies[0]
 }
 
 func (s *Smart) IsL3Protocol(metadata *C.Metadata) bool {
-	return s.Unwrap(metadata, false).IsL3Protocol(metadata)
+	proxy := s.Unwrap(metadata, false)
+	return proxy != nil && proxy.IsL3Protocol(metadata)
 }
 
 func (s *Smart) SupportUDP() bool {
@@ -701,7 +713,7 @@ func (s *Smart) Proxies() []C.Proxy {
 	return s.GetProxies(false)
 }
 
-func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinned C.Proxy, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool) ([]C.Proxy, bool) {
+func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinned C.Proxy, names []string, weights []float64, all []C.Proxy, minCount int, isUDP, reserve bool) ([]C.Proxy, bool) {
 	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
 	wtFailNodes, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
@@ -753,7 +765,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 				continue
 			}
 		}
-		if s.exitWatch.Defer(wildcardTarget, name, now, smart.ProbeTimeout) {
+		if s.exitWatch.Defer(wildcardTarget, name, now, smart.ProbeTimeout, reserve) {
 			if i == 0 {
 				softSkipped = true
 			}
@@ -845,7 +857,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 		if !kp.proxy.AliveForTestUrl(s.testUrl) || (isUDP && !kp.proxy.SupportUDP()) {
 			continue
 		}
-		if s.exitWatch.Defer(wildcardTarget, name, now, smart.ProbeTimeout) {
+		if s.exitWatch.Defer(wildcardTarget, name, now, smart.ProbeTimeout, reserve) {
 			continue
 		}
 		filtered = append(filtered, kp)
@@ -874,7 +886,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 			p := kp.proxy
 			if (wtFailNodes[p.Name()] == 0 || (wtBlocked && wtFailNodes[p.Name()] != 1)) &&
 				p.AliveForTestUrl(s.testUrl) && (!isUDP || p.SupportUDP()) &&
-				!s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
+				!s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout, reserve) {
 				selected = append(selected, p)
 			}
 			if len(selected) >= minCount {
@@ -885,7 +897,8 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 		if len(selected) == 0 {
 			for _, kp := range ranked {
 				p := kp.proxy
-				if p.AliveForTestUrl(s.testUrl) && !s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
+				if p.AliveForTestUrl(s.testUrl) && (!isUDP || p.SupportUDP()) &&
+					!s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout, reserve) {
 					selected = append(selected, p)
 				}
 				if len(selected) >= minCount {
@@ -897,7 +910,8 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 		if len(selected) == 0 {
 			for _, kp := range ranked {
 				p := kp.proxy
-				if wtFailNodes[p.Name()] == 1 || s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
+				if (isUDP && !p.SupportUDP()) || wtFailNodes[p.Name()] == 1 ||
+					s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout, reserve) {
 					continue
 				}
 				selected = append(selected, p)
@@ -915,8 +929,8 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, pinne
 			if !p.AliveForTestUrl(s.testUrl) || (isUDP && !p.SupportUDP()) {
 				continue
 			}
-			if s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) &&
-				s.exitWatch.AllowFallback(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
+			if s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout, reserve) &&
+				(!reserve || s.exitWatch.AllowFallback(wildcardTarget, p.Name(), now, smart.ProbeTimeout)) {
 				selected = append(selected, p)
 				break
 			}

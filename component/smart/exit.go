@@ -587,7 +587,7 @@ func (t *SuspectTracker) Active() bool {
 	return t.active.Load()
 }
 
-func (t *SuspectTracker) Defer(target, key, owner string, now time.Time, lease time.Duration) bool {
+func (t *SuspectTracker) Defer(target, key, owner string, now time.Time, lease time.Duration, reserve bool) bool {
 	if !t.active.Load() || target == "" || key == "" || owner == "" {
 		return false
 	}
@@ -600,6 +600,9 @@ func (t *SuspectTracker) Defer(target, key, owner string, now time.Time, lease t
 		return true
 	}
 	state, leased := t.halfOpen[target][key]
+	if !reserve {
+		return suspected || (leased && state.expires > nowNano)
+	}
 	if !suspected && !leased {
 		return false
 	}
@@ -1191,18 +1194,18 @@ func (w *ExitWatcher) Suspected(target, node string) bool {
 	return false
 }
 
-func (w *ExitWatcher) Defer(target, node string, now time.Time, lease time.Duration) bool {
+func (w *ExitWatcher) Defer(target, node string, now time.Time, lease time.Duration, reserve bool) bool {
 	if !w.regions.Active() && !w.asns.Active() {
 		return false
 	}
 	region, asn, _ := w.exitLabel(target, node)
-	if w.wantASN != nil && w.wantASN() && asn != "" && w.asns.Defer(target, asn, node, now, lease) {
+	if w.wantASN != nil && w.wantASN() && asn != "" && w.asns.Defer(target, asn, node, now, lease, reserve) {
 		return true
 	}
 	if region == "" {
 		return false
 	}
-	return w.regions.Defer(target, region, node, now, lease)
+	return w.regions.Defer(target, region, node, now, lease, reserve)
 }
 
 func (w *ExitWatcher) AllowFallback(target, node string, now time.Time, lease time.Duration) bool {
