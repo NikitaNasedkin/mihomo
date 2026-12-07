@@ -419,6 +419,7 @@ func (v *Vless) SupportUOT() bool {
 func (v *Vless) ProxyInfo() C.ProxyInfo {
 	info := v.Base.ProxyInfo()
 	info.DialerProxy = v.option.DialerProxy
+	info.PooledUDPTransport = v.gunClient != nil
 	return info
 }
 

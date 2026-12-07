@@ -474,6 +474,11 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 // dialTimeout converts the remembered connect time into a deadline: a node that was slow
 // before fails fast instead of holding the whole batch until the default timeout.
 func (s *Smart) dialTimeout(metadata *C.Metadata, proxy C.Proxy, max time.Duration) time.Duration {
+	if metadata.NetWork == C.UDP && proxy.ProxyInfo().PooledUDPTransport {
+		// A pooled stream can open in one millisecond. That sample cannot set
+		// a deadline for the next handshake after the pooled connection closes.
+		return max
+	}
 	historyConnectTime := s.getHistoryConnectStats(metadata, proxy)
 	if historyConnectTime <= 0 {
 		return max
