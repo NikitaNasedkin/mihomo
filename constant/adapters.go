@@ -122,6 +122,9 @@ type ProxyInfo struct {
 	RoutingMark  int
 	ProviderName string
 	DialerProxy  string
+
+	// PooledUDPTransport can reuse a connection that would take longer to establish again.
+	PooledUDPTransport bool
 }
 
 type ProxyAdapter interface {

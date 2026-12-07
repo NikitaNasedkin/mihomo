@@ -56,6 +56,27 @@ type GroupBaseOption struct {
 	Providers      []P.ProxyProvider
 }
 
+type udpDialTimeoutKey struct{}
+
+// Each delegating group passes the policy to the child it actually dials. The
+// outer Smart attempt supplies the hard deadline, and a nested Smart applies its
+// own policy within that deadline.
+func listenPacketThroughGroup(ctx context.Context, proxy C.Proxy, metadata *C.Metadata) (C.PacketConn, error) {
+	if timeout, ok := ctx.Value(udpDialTimeoutKey{}).(func(*C.Metadata) time.Duration); ok {
+		switch proxy.Type() {
+		case C.Selector, C.Fallback, C.URLTest, C.LoadBalance, C.Smart:
+		default:
+			// A warm pooled stream's timing does not bound a cold handshake.
+			if !proxy.ProxyInfo().PooledUDPTransport {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, timeout(metadata))
+				defer cancel()
+			}
+		}
+	}
+	return proxy.ListenPacketContext(ctx, metadata)
+}
+
 func NewGroupBase(opt GroupBaseOption) *GroupBase {
 	var excludeTypeArray []string
 	if opt.ExcludeType != "" {

@@ -151,7 +151,7 @@ func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Meta
 	}()
 
 	proxy := lb.Unwrap(metadata, true)
-	return proxy.ListenPacketContext(ctx, metadata)
+	return listenPacketThroughGroup(ctx, proxy, metadata)
 }
 
 // SupportUDP implements C.ProxyAdapter

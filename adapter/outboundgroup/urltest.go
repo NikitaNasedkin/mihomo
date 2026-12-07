@@ -79,7 +79,7 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 // ListenPacketContext implements C.ProxyAdapter
 func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 	proxy := u.fast(true)
-	pc, err := proxy.ListenPacketContext(ctx, metadata)
+	pc, err := listenPacketThroughGroup(ctx, proxy, metadata)
 	if err == nil {
 		pc.AppendToChains(u)
 	} else {

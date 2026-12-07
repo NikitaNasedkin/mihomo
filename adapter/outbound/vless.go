@@ -373,9 +373,14 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		return nil, err
 	}
 
-	c, err := v.dialContext(ctx)
+	var c net.Conn
+	if v.gunClient != nil {
+		c, err = v.gunClient.DialWithTransport(ctx)
+	} else {
+		c, err = v.dialContext(ctx)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	defer func(c net.Conn) {
 		safeConnClose(c, err)
@@ -414,6 +419,7 @@ func (v *Vless) SupportUOT() bool {
 func (v *Vless) ProxyInfo() C.ProxyInfo {
 	info := v.Base.ProxyInfo()
 	info.DialerProxy = v.option.DialerProxy
+	info.PooledUDPTransport = v.gunClient != nil
 	return info
 }
 
@@ -568,7 +574,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 		dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := v.dialer.DialContext(ctx, "tcp", v.addr)
 			if err != nil {
-				return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+				return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 			}
 			return c, nil
 		}

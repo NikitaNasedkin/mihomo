@@ -73,10 +73,7 @@ func TestGetTCPStats_Loopback(t *testing.T) {
 	t.Logf("Platform: %s, SegsOut: %d, RetransSegs: %d, BytesSent: %d, BytesRetrans: %d, LossRate: %.4f",
 		runtime.GOOS, stats.SegsOut, stats.RetransSegs, stats.BytesSent, stats.BytesRetrans, lossRate)
 
-	if lossRate != 0 {
-		t.Errorf("expected 0 loss rate on loopback, got %.4f", lossRate)
-	}
-
+	// Kernels can report retransmissions even on loopback. LossRate has its own unit tests.
 	// FreeBSD fills BytesSent through TCP_PERF_INFO, Linux fills SegsOut through TCP_INFO
 	if stats.SegsOut == 0 && stats.BytesSent == 0 {
 		t.Error("expected non-zero sent statistics (SegsOut or BytesSent)")

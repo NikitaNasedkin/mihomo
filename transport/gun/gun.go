@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
+	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
 	"github.com/metacubex/mihomo/common/pool"
 	tlsC "github.com/metacubex/mihomo/component/tls"
@@ -42,6 +43,8 @@ var defaultHeader = http.Header{
 
 type DialFn = func(ctx context.Context, network, addr string) (net.Conn, error)
 
+type requestDialContextKey struct{}
+
 type Conn struct {
 	initFn func(addr *httputils.NetAddr) (io.ReadCloser, error)
 	writer io.Writer // writer must not nil
@@ -53,9 +56,10 @@ type Conn struct {
 	reader   io.ReadCloser
 	remain   int
 
-	closeMutex sync.Mutex
-	closed     bool
-	onClose    func()
+	closeMutex    sync.Mutex
+	closed        bool
+	cancelRequest context.CancelFunc
+	onClose       func()
 
 	// deadlines
 	deadline *time.Timer
@@ -193,6 +197,9 @@ func (g *Conn) Close() error {
 		return nil
 	}
 	g.closed = true
+	if g.cancelRequest != nil {
+		g.cancelRequest()
+	}
 
 	var errorArr []error
 
@@ -298,17 +305,26 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 	protocols.SetUnencryptedHTTP2(true)
 	transport := &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			wrapped, err := dialFunc(ctx, network, addr)
-			if err != nil {
-				return nil, err
+			// http.Transport keeps request values but detaches cancellation
+			// before dialing. Reconnect it for an explicit, bounded open.
+			if requestCtx, ok := ctx.Value(requestDialContextKey{}).(context.Context); ok {
+				if err := requestCtx.Err(); err != nil {
+					return nil, err
+				}
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				stop := contextutils.AfterFunc(requestCtx, cancel)
+				defer stop()
 			}
-			return wrapped, nil
+			return dialFunc(ctx, network, addr)
 		},
 		Protocols:          protocols,
 		DisableCompression: true,
 		HTTP2: &http.HTTP2Config{
-			SendPingTimeout: time.Duration(gunCfg.PingInterval) * time.Second, // If zero, no health check is performed,
-			PingTimeout:     0,
+			SendPingTimeout:  time.Duration(gunCfg.PingInterval) * time.Second, // If zero, no health check is performed,
+			PingTimeout:      0,
+			WriteByteTimeout: C.DefaultTCPTimeout,
 		},
 	}
 
@@ -330,6 +346,23 @@ func ServiceNameToPath(serviceName string) string {
 }
 
 func (t *Transport) Dial() (net.Conn, error) {
+	return t.dial(context.Background(), false)
+}
+
+type requestBody struct {
+	io.ReadCloser
+	onRead func()
+}
+
+func (b requestBody) Read(p []byte) (int, error) {
+	b.onRead()
+	return b.ReadCloser.Read(p)
+}
+
+func (t *Transport) dial(ctx context.Context, waitForTransport bool) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	serviceName := "GunService"
 	if t.cfg.ServiceName != "" {
 		serviceName = t.cfg.ServiceName
@@ -358,7 +391,22 @@ func (t *Transport) Dial() (net.Conn, error) {
 		ProtoMinor: 0,
 		Header:     header,
 	}
-	request = request.WithContext(t.ctx)
+	requestContext, cancelRequest := context.WithCancel(t.ctx)
+	var transportReady chan error
+	var reportTransport func(error)
+	if waitForTransport {
+		transportReady = make(chan error, 1)
+		var reportOnce sync.Once
+		reportTransport = func(err error) {
+			reportOnce.Do(func() { transportReady <- err })
+		}
+		// The HTTP/2 transport starts reading the request body after it
+		// successfully writes and flushes HEADERS. The server may wait for
+		// payload before sending its own headers.
+		request.Body = requestBody{ReadCloser: reader, onRead: func() { reportTransport(nil) }}
+		requestContext = context.WithValue(requestContext, requestDialContextKey{}, requestContext)
+	}
+	request = request.WithContext(requestContext)
 	initStarted := make(chan struct{})
 
 	conn := &Conn{
@@ -366,12 +414,16 @@ func (t *Transport) Dial() (net.Conn, error) {
 			close(initStarted)
 			request = request.WithContext(httputils.NewAddrContext(addr, request.Context()))
 			response, err := t.transport.RoundTrip(request)
+			if reportTransport != nil {
+				reportTransport(err)
+			}
 			if err != nil {
 				return nil, err
 			}
 			return response.Body, nil
 		},
-		writer: writer,
+		writer:        writer,
+		cancelRequest: cancelRequest,
 	}
 
 	t.count.Add(1)
@@ -382,6 +434,21 @@ func (t *Transport) Dial() (net.Conn, error) {
 	// ensure conn.initOnce.Do has been called before return
 	// prevent the race caused by the return side immediately calling conn.Close
 	<-initStarted
+	if waitForTransport {
+		var err error
+		select {
+		case err = <-transportReady:
+			if err == nil {
+				err = ctx.Err()
+			}
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
 
 	return conn, nil
 }
@@ -409,6 +476,12 @@ func NewClient(maker func() *Transport, maxConnections, minStreams, maxStreams i
 
 func (c *Client) Dial() (net.Conn, error) {
 	return c.getTransport().Dial()
+}
+
+// DialWithTransport waits for HTTP/2 to send the request headers. The context
+// bounds the dial only, so canceling it after success leaves the stream open.
+func (c *Client) DialWithTransport(ctx context.Context) (net.Conn, error) {
+	return c.getTransport().dial(ctx, true)
 }
 
 func (c *Client) Close() error {
